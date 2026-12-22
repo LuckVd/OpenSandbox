@@ -567,17 +567,35 @@ func TestSnapshotSourceLookup(t *testing.T) {
 	for _, tc := range cases {
 		bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default"}}
 		podName := tc.name + "-0"
-		if tc.name == "allocated" {
+		allocated := tc.name == "allocated"
+		if allocated {
 			bs.Spec.PoolRef = "pool"
 			podName = "pool-pod"
 			setSandboxAllocation(bs, sandboxAllocation{Pods: []string{podName}})
 		}
 		if tc.name != "missing-sandbox" {
 			require.NoError(t, live.Create(ctx, bs))
+			require.NoError(t, live.Get(ctx, client.ObjectKey{Namespace: "default", Name: tc.name}, bs))
 		}
 		if tc.failReason == "" {
+			podMeta := metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace}
+			if tc.name == "list" {
+				podMeta.Labels = map[string]string{labelBatchSandboxNameKey: tc.name}
+			}
+			// Dedicated Pods must be controlled by this exact BatchSandbox
+			// instance; the pool Pod stays unowned because snapshots select it
+			// through the allocation record instead.
+			if !allocated {
+				podMeta.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: sandboxv1alpha1.GroupVersion.String(),
+					Kind:       "BatchSandbox",
+					Name:       bs.Name,
+					UID:        bs.UID,
+					Controller: ptrToBool(true),
+				}}
+			}
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace},
+				ObjectMeta: podMeta,
 				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
 			}
 			require.NoError(t, live.Create(ctx, pod))
@@ -663,6 +681,99 @@ func TestSnapshotSourceLookup(t *testing.T) {
 		names = append(names, job.Name)
 	}
 	require.ElementsMatch(t, []string{"sandbox-commit", "allocated-commit", "list-commit", "fallback-commit"}, names)
+}
+
+func newOwnedBatchSandboxPod(name, namespace, sandboxName string, sandboxUID types.UID, opts ...func(*corev1.Pod)) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			UID:       types.UID(name + "-uid"),
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       sandboxName,
+				UID:        sandboxUID,
+				Controller: ptrToBool(true),
+			}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	for _, opt := range opts {
+		opt(pod)
+	}
+	return pod
+}
+
+func TestFindPodForSandbox_SkipsPodFromPreviousSameNameBatchSandbox(t *testing.T) {
+	oldInstancePod := newOwnedBatchSandboxPod("same-name-0", "default", "same-name", types.UID("old-sandbox"), func(pod *corev1.Pod) {
+		pod.Labels = map[string]string{labelBatchSandboxNameKey: "same-name"}
+	})
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "same-name", Namespace: "default", UID: types.UID("new-sandbox")},
+	}
+
+	r := newTestSnapshotReconciler(oldInstancePod, bs)
+	pod, err := r.findPodForSandbox(context.Background(), bs, bs.Namespace)
+	require.NoError(t, err)
+	assert.Nil(t, pod, "a Running Pod owned by the previous same-name BatchSandbox must not serve the snapshot")
+}
+
+func TestFindPodForSandbox_SkipsTerminatingPodAndSelectsCurrentInstance(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "same-name", Namespace: "default", UID: types.UID("new-sandbox")},
+	}
+	terminating := newOwnedBatchSandboxPod("same-name-0", "default", bs.Name, bs.UID, func(pod *corev1.Pod) {
+		pod.Labels = map[string]string{labelBatchSandboxNameKey: bs.Name}
+		pod.Finalizers = []string{"test.opensandbox.io/keep-terminating"}
+		pod.DeletionTimestamp = ptrToTime(metav1.Now())
+	})
+	current := newOwnedBatchSandboxPod("same-name-1", "default", bs.Name, bs.UID, func(pod *corev1.Pod) {
+		pod.Labels = map[string]string{labelBatchSandboxNameKey: bs.Name}
+	})
+
+	r := newTestSnapshotReconciler(terminating, current, bs)
+	pod, err := r.findPodForSandbox(context.Background(), bs, bs.Namespace)
+	require.NoError(t, err)
+	require.NotNil(t, pod)
+	assert.Equal(t, "same-name-1", pod.Name, "the terminating Pod must be skipped in favor of the live one")
+}
+
+func TestFindPodForSandbox_NameFallbackRequiresCurrentOwner(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "same-name", Namespace: "default", UID: types.UID("new-sandbox")},
+	}
+	current := newOwnedBatchSandboxPod("same-name-0", "default", bs.Name, bs.UID)
+
+	r := newTestSnapshotReconciler(current, bs)
+	pod, err := r.findPodForSandbox(context.Background(), bs, bs.Namespace)
+	require.NoError(t, err)
+	require.NotNil(t, pod)
+	assert.Equal(t, "same-name-0", pod.Name, "a dedicated Pod with the matching controller owner is selected by name fallback")
+}
+
+func TestFindPodForSandbox_AllocationPathKeepsPoolPodSelection(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "same-name", Namespace: "default", UID: types.UID("new-sandbox")},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool"},
+	}
+	setSandboxAllocation(bs, sandboxAllocation{Pods: []string{"pool-pod"}})
+	poolPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod",
+			Namespace: "default",
+			UID:       types.UID("pool-pod-uid"),
+		},
+		Spec:   corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	r := newTestSnapshotReconciler(bs, poolPod)
+	pod, err := r.findPodForSandbox(context.Background(), bs, bs.Namespace)
+	require.NoError(t, err)
+	require.NotNil(t, pod)
+	assert.Equal(t, "pool-pod", pod.Name, "Pool Pods stay selected through the allocation record without a BatchSandbox owner")
 }
 
 func TestSandboxSnapshotHandlePending_MissingRegistrySetsFailedCondition(t *testing.T) {
@@ -778,6 +889,7 @@ func TestSandboxSnapshotHandlePending_PublicSnapshotUsesSnapshotIDTag(t *testing
 			Name:       "test-bs",
 			Namespace:  "default",
 			Generation: 7,
+			UID:        types.UID("test-bs-uid"),
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{
 			Template: &corev1.PodTemplateSpec{
@@ -796,6 +908,13 @@ func TestSandboxSnapshotHandlePending_PublicSnapshotUsesSnapshotIDTag(t *testing
 			Labels: map[string]string{
 				labelBatchSandboxNameKey: "test-bs",
 			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       "test-bs",
+				UID:        "test-bs-uid",
+				Controller: ptrToBool(true),
+			}},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "node-a",

@@ -224,6 +224,19 @@ func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot
 	return ctrl.Result{}, nil
 }
 
+// isCurrentBatchSandboxPod reports whether the Pod is a dedicated Pod still
+// controlled by this exact BatchSandbox instance and not terminating. After a
+// same-name BatchSandbox is recreated, the previous instance's Pod can remain
+// Running with the same name label until the garbage collector removes it, so
+// the controller owner UID must match before the Pod can serve a snapshot.
+func isCurrentBatchSandboxPod(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox) bool {
+	if pod == nil || pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil {
+		return false
+	}
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.Kind == "BatchSandbox" && owner.UID == bs.UID
+}
+
 // findPodForSandbox returns (nil, nil) only when the lookups found no running Pod.
 // Read errors must reach the reconciler so a temporary failure cannot fail the snapshot.
 func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, namespace string) (*corev1.Pod, error) {
@@ -238,6 +251,8 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		return pod, nil
 	}
 
+	// Pool Pods are owned by the Pool and are selected from allocation state,
+	// so this lookup intentionally skips the ownership check below.
 	if alloc, err := parseSandboxAllocation(bs); err == nil {
 		for _, name := range alloc.Pods {
 			if pod, err := getRunningPod(name); err != nil || pod != nil {
@@ -254,12 +269,22 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		return nil, fmt.Errorf("failed to list pods: %w", err)
 	}
 	for i := range podList.Items {
-		if podList.Items[i].Status.Phase == corev1.PodRunning {
+		if isCurrentBatchSandboxPod(&podList.Items[i], bs) {
 			return &podList.Items[i], nil
 		}
 	}
 
-	return getRunningPod(batchSandboxPodName(bs, batchSandboxFirstPodIndex))
+	// The name fallback resolves dedicated Pods deterministically, and a Pod
+	// from a previous same-name BatchSandbox can still carry that name, so it
+	// must pass the same ownership check before it can serve a snapshot.
+	pod, err := getRunningPod(batchSandboxPodName(bs, batchSandboxFirstPodIndex))
+	if err != nil {
+		return nil, err
+	}
+	if isCurrentBatchSandboxPod(pod, bs) {
+		return pod, nil
+	}
+	return nil, nil
 }
 
 func snapshotImageTag(snapshot *sandboxv1alpha1.SandboxSnapshot, bs *sandboxv1alpha1.BatchSandbox) string {

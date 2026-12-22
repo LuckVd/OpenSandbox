@@ -166,9 +166,9 @@ func TestSandboxSnapshotHandlePending_ImageURITemplate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			controller := true
-			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "team", Generation: 3}}
+			bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "team", Generation: 3, UID: "bs-uid"}}
 			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "team", UID: "pod-uid", Labels: map[string]string{labelBatchSandboxNameKey: bs.Name}},
+				ObjectMeta: metav1.ObjectMeta{Name: "source", Namespace: "team", UID: "pod-uid", Labels: map[string]string{labelBatchSandboxNameKey: bs.Name}, OwnerReferences: []metav1.OwnerReference{{APIVersion: sandboxv1alpha1.GroupVersion.String(), Kind: "BatchSandbox", Name: bs.Name, UID: bs.UID, Controller: &controller}}},
 				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main"}, {Name: "sidecar"}}},
 				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 			}
